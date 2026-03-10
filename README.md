@@ -1,196 +1,235 @@
-> ⚠️ **This is an automatically published [staged repository](https://git.k8s.io/kubernetes/staging#external-repository-staging-area) for Kubernetes**.   
-> Contributions, including issues and pull requests, should be made to the main Kubernetes repository: [https://github.com/kubernetes/kubernetes](https://github.com/kubernetes/kubernetes).  
-> This repository is read-only for importing, and not used for direct contributions.  
-> See [CONTRIBUTING.md](./CONTRIBUTING.md) for more details.
+# Shell API Server
 
-# sample-apiserver
-
-Demonstration of how to use the k8s.io/apiserver library to build a functional API server.
-
-**Note:** go-get or vendor this package as `k8s.io/sample-apiserver`.
-
-## Purpose
-
-You may use this code if you want to build an Extension API Server to use with API Aggregation, or to build a stand-alone Kubernetes-style API server.
-
-However, consider two other options:
-  * **CRDs**:  if you just want to add a resource to your kubernetes cluster, then consider using Custom Resource Definition a.k.a CRDs.  They require less coding and rebasing.  Read about the differences between Custom Resource Definitions vs Extension API Servers [here](https://kubernetes.io/docs/concepts/api-extension/custom-resources).
-  * **Apiserver-builder**: If you want to build an Extension API server, consider using [apiserver-builder](https://github.com/kubernetes-incubator/apiserver-builder) instead of this repo.  The Apiserver-builder is a complete framework for generating the apiserver, client libraries, and the installation program.
-
-If you do decide to use this repository, then the recommended pattern is to fork this repository, modify it to add your types, and then periodically rebase your changes on top of this repo, to pick up improvements and bug fixes to the apiserver.
-
-
-## Compatibility
-
-HEAD of this repo will match HEAD of k8s.io/apiserver, k8s.io/apimachinery, and k8s.io/client-go.
-
-## Where does it come from?
-
-`sample-apiserver` is synced from https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/sample-apiserver.
-Code changes are made in that location, merged into `k8s.io/kubernetes` and later synced here.
-
-## Fetch sample-apiserver and its dependencies
-
-Issue the following commands --- starting in whatever working directory you
-like.
-
-```sh
-git clone https://github.com/kubernetes/sample-apiserver
-cd sample-apiserver
-```
-
-### When using Go modules
-
-Note, however, that if you intend to
-[generate code](#changes-to-the-types) then you will also need the
-code-generator repo to exist in an old-style location.  One easy way
-to do this is to use the command `go mod vendor` to create and
-populate the `vendor` directory.
-
-### A Note on kubernetes/kubernetes
-
-If you are developing Kubernetes according to
-https://github.com/kubernetes/community/blob/master/contributors/guide/github-workflow.md
-then you already have a copy of this demo in
-`kubernetes/staging/src/k8s.io/sample-apiserver` and its dependencies
---- including the code generator --- are in usable locations.
-
-
-## Normal Build and Deploy
-
-### Changes to the Types
-
-If you change the API object type definitions in any of the
-`pkg/apis/.../types.go` files then you will need to update the files
-generated from the type definitions.  To do this, first
-[create the vendor directory if necessary](#when-using-go-modules)
-and then invoke `hack/update-codegen.sh` with `sample-apiserver` as
-your current working directory; the script takes no arguments.
-
-### Authentication plugins
-
-The normal build supports only a very spare selection of
-authentication methods.  There is a much larger set available in
-https://github.com/kubernetes/client-go/tree/master/plugin/pkg/client/auth
-.  If you want your server to support one of those, such as `oidc`,
-then add an import of the appropriate package to
-`sample-apiserver/main.go`.  Here is an example:
-
-``` go
-import _ "k8s.io/client-go/plugin/pkg/client/auth/oidc"
-```
-
-Alternatively you could add support for all of them, with an import
-like this:
-
-``` go
-import _ "k8s.io/client-go/plugin/pkg/client/auth"
-```
-
-### Build the Binary
-
-With `sample-apiserver` as your current working directory, issue the
-following command:
+A Kubernetes Aggregated API Server where CRUD operations are implemented as shell scripts.
+No etcd, no in-memory store — scripts read from and write to **reality directly**.
 
 ```
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -a -o artifacts/simple-image/kube-sample-apiserver
+kubectl get dockercontainer my-app
+        ↓
+   shell-apiserver
+        ↓
+   read.sh my-app
+        ↓
+   docker inspect my-app
+        ↓
+   JSON response
 ```
 
-### Build the Container Image
+## Features
 
-With `sample-apiserver` as your current working directory, issue the
-following commands with `MYPREFIX` and `MYTAG` replaced by something
-suitable.
+- **No storage backend** — reality is the source of truth
+- **Shell-based handlers** — CRUD operations are plain shell scripts
+- **Standard kubectl** — get, describe, delete, watch, -o json/yaml
+- **Full RBAC** — standard ClusterRole/RoleBinding
+- **OpenAPI/SSA** — generated from CRD schemas
+- **Watch support** — streaming events via long-running scripts
+
+## Quick Start
+
+### Prerequisites
+
+- Go 1.23+
+- Docker (for the example provider)
+
+### Run Locally
+
+```bash
+# Build and start the server
+./hack/run-local.sh
+
+# In another terminal, use the generated kubeconfig
+export KUBECONFIG=$(pwd)/.kubeconfig
+
+# List Docker containers as Kubernetes resources
+kubectl get dockercontainers
+
+# Get a specific container
+kubectl get dockercontainer <container-name> -o yaml
+```
+
+### Example Output
+
+```bash
+$ kubectl get dockercontainers
+NAME                   CREATED AT
+my-nginx               2025-01-15T10:30:00Z
+my-postgres            2025-01-15T09:00:00Z
+
+$ kubectl get dockercontainer my-nginx -o yaml
+apiVersion: shell.io/v1
+kind: DockerContainer
+metadata:
+  name: my-nginx
+  namespace: default
+spec:
+  image: nginx:latest
+  command: ["nginx", "-g", "daemon off;"]
+status:
+  phase: Running
+  containerId: abc123...
+```
+
+## Architecture
 
 ```
-docker build -t MYPREFIX/kube-sample-apiserver:MYTAG ./artifacts/simple-image
-docker push MYPREFIX/kube-sample-apiserver:MYTAG
+┌─────────────────────────────────────────────────┐
+│               kube-apiserver                    │
+│         (aggregation layer)                     │
+└──────────────────┬──────────────────────────────┘
+                   │  APIService registration
+                   ▼
+┌─────────────────────────────────────────────────┐
+│           shell-apiserver (Go)                  │
+│                                                 │
+│  HTTP verb → shell executor → runtime.Object    │
+│                                                 │
+│  GET    /resource/:name  →  read.sh   <name>   │
+│  GET    /resource        →  list.sh            │
+│  POST   /resource        →  create.sh  (stdin) │
+│  PUT    /resource/:name  →  update.sh  (stdin) │
+│  DELETE /resource/:name  →  delete.sh <name>   │
+│  GET    ?watch=true      →  watch.sh           │
+└──────────────────┬──────────────────────────────┘
+                   │
+        ┌──────────▼──────────┐
+        │   provider scripts  │
+        └─────────────────────┘
 ```
 
-### Deploy into a Kubernetes Cluster
+## Creating a Provider
 
-Edit `artifacts/example/deployment.yaml`, updating the pod template's image
-reference to match what you pushed and setting the `imagePullPolicy`
-to something suitable.  Then call:
+Each provider is a directory containing a CRD schema and shell scripts:
 
 ```
-kubectl apply -f artifacts/example
+providers/myresource/
+├── schema.yaml     # CRD manifest (defines the resource)
+├── create.sh       # stdin: JSON → stdout: JSON
+├── read.sh         # args: <name> → stdout: JSON
+├── list.sh         # stdout: JSON list
+├── update.sh       # args: <name>, stdin: JSON → stdout: JSON
+├── delete.sh       # args: <name> → exit 0 or error
+└── watch.sh        # stdout: stream of JSON events (optional)
 ```
 
-## Running it stand-alone
+### schema.yaml
 
-During development it is helpful to run sample-apiserver stand-alone, i.e. without
-a Kubernetes API server for authn/authz and without aggregation. This is possible, but needs
-a couple of flags, keys and certs as described below. You will still need some kubeconfig,
-e.g. `~/.kube/config`, but the Kubernetes cluster is not used for authn/z. A minikube or
-hack/local-up-cluster.sh cluster will work.
+Standard Kubernetes CRD format:
 
-Instead of trusting the aggregator inside kube-apiserver, the described setup uses local
-client certificate based X.509 authentication and authorization. This means that the client
-certificate is trusted by a CA and the passed certificate contains the group membership
-to the `system:masters` group. As we disable delegated authorization with `--authorization-skip-lookup`,
-only this superuser group is authorized.
+```yaml
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: myresources.example.io
+spec:
+  group: example.io
+  names:
+    kind: MyResource
+    plural: myresources
+    singular: myresource
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                field1:
+                  type: string
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+```
 
-1. First we need a CA to later sign the client certificate:
+### Exit Codes
 
-   ``` shell
-   openssl req -nodes -new -x509 -keyout ca.key -out ca.crt
-   ```
+| Code | HTTP Status | Meaning       |
+|------|-------------|---------------|
+| 0    | 200/201     | Success       |
+| 1    | 500         | Generic error |
+| 2    | 404         | Not found     |
+| 3    | 409         | Conflict      |
+| 4    | 422         | Invalid input |
 
-2. Then we create a client cert signed by this CA for the user `development` in the superuser group
-   `system:masters`:
+### Environment Variables
 
-   ``` shell
-   openssl req -out client.csr -new -newkey rsa:4096 -nodes -keyout client.key -subj "/CN=development/O=system:masters"
-   openssl x509 -req -days 365 -in client.csr -CA ca.crt -CAkey ca.key -set_serial 01 -sha256 -out client.crt
-   ```
+Scripts receive these environment variables:
 
-3. As curl requires client certificates in p12 format with password, do the conversion:
+| Variable    | Description                              |
+|-------------|------------------------------------------|
+| `NAMESPACE` | Kubernetes namespace (for namespaced resources) |
 
-   ``` shell
-   openssl pkcs12 -export -in ./client.crt -inkey ./client.key -out client.p12 -passout pass:password
-   ```
+### Example: read.sh
 
-4. With these keys and certs in-place, we start the server:
+```bash
+#!/bin/bash
+NAME="$1"
+docker inspect "$NAME" --format '{{json .}}' | jq '{
+  apiVersion: "shell.io/v1",
+  kind: "DockerContainer",
+  metadata: {
+    name: .Name[1:],
+    namespace: "default",
+    creationTimestamp: .Created
+  },
+  spec: {
+    image: .Config.Image,
+    command: .Config.Cmd,
+    env: (.Config.Env | to_entries | map({key: .value | split("=")[0], value: .value | split("=")[1:] | join("=")}))
+  },
+  status: {
+    phase: (if .State.Running then "Running" else "Stopped" end),
+    containerId: .Id
+  }
+}'
+```
 
-   ``` shell
-   etcd &
-   sample-apiserver --secure-port 8443 --etcd-servers http://127.0.0.1:2379 --v=7 \
-      --client-ca-file ca.crt \
-      --kubeconfig ~/.kube/config \
-      --authentication-kubeconfig ~/.kube/config \
-      --authorization-kubeconfig ~/.kube/config
-   ```
+## Testing
 
-   The first kubeconfig is used for the shared informers to access
-   Kubernetes resources. The second kubeconfig passed to
-   `--authentication-kubeconfig` is used to satisfy the delegated
-   authenticator. The third kubeconfig passed to
-   `--authorized-kubeconfig` is used to satisfy the delegated
-   authorizer. Neither the authenticator, nor the authorizer will
-   actually be used: due to `--client-ca-file`, our development X.509
-   certificate is accepted and authenticates us as `system:masters`
-   member. `system:masters` is the superuser group such that delegated
-   authorization is skipped.
+```bash
+# Run all tests
+go test ./...
 
-5. Use curl to access the server using the client certificate in p12 format for authentication:
+# Run with verbose output
+go test ./... -v
+```
 
-   ``` shell
-   curl -fv -k --cert-type P12 --cert client.p12:password \
-      https://localhost:8443/apis/wardle.example.com/v1alpha1/namespaces/default/flunders
-   ```
+## Configuration
 
-   Or use wget:
-   ``` shell
-   wget -O- --no-check-certificate \
-      --certificate client.crt --private-key client.key \
-      https://localhost:8443/apis/wardle.example.com/v1alpha1/namespaces/default/flunders
-   ```
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--providers-dir` | `/providers` | Directory containing shell providers |
+| `--secure-port` | `443` | HTTPS port |
+| `--bind-address` | `0.0.0.0` | Listen address |
 
-   Note: Recent OSX versions broke client certs with curl. On Mac try `brew install httpie` and then:
+## Design Documents
 
-   ``` shell
-   http --verify=no --cert client.crt --cert-key client.key \
-      https://localhost:8443/apis/wardle.example.com/v1alpha1/namespaces/default/flunders
-   ```
+- [DESIGN.md](DESIGN.md) — Full design document
+- [docs/adr/](docs/adr/) — Architecture Decision Records
 
+## Comparison
+
+|                  | shell-apiserver | shell-operator | Crossplane Provider |
+|------------------|-----------------|----------------|---------------------|
+| State backend    | None (reality)  | etcd (CRs)     | etcd (CRs)          |
+| Language         | Shell           | Shell          | Go                  |
+| Owns API         | Yes (aggregated)| No (CRD)       | Yes (aggregated)    |
+| Reconcile loop   | No              | Yes            | Yes                 |
+| Complexity       | Minimal         | Low            | High                |
+
+## Non-Goals
+
+- **No storage** — scripts may use their own persistence, apiserver does not
+- **No reconcile loop** — use shell-operator if you need eventual consistency
+- **No GitOps** — this is imperative, not declarative
+- **No auto-generated CRDs** — schema defined manually
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) for details.
